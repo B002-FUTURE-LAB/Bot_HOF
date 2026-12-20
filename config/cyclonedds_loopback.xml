@@ -1,0 +1,12 @@
+<CycloneDDS>
+  <Domain id="any">
+    <General>
+      <Interfaces><NetworkInterface address="127.0.0.1" multicast="true"/></Interfaces>
+      <DontRoute>true</DontRoute>
+    </General>
+    <Discovery>
+      <!-- Nav2 + backend + RViz passam do limite padrao de participantes. -->
+      <MaxAutoParticipantIndex>120</MaxAutoParticipantIndex>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

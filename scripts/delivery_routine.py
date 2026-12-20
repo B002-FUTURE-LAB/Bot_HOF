@@ -5,6 +5,7 @@ delivery_routine.py
 Rotina de Delivery:
   classe fresca → undock → pickup_point → handshake → delivery_red/blue → dock
 """
+import re
 import time
 from typing import Optional
 
@@ -16,17 +17,17 @@ from mission_base import MissionBase
 def delivery_target_for_class(product_class: str) -> Optional[str]:
     """Traduz somente classes explicitamente reconhecidas em um destino."""
     normalized = product_class.strip().lower().replace("-", "_").replace(" ", "_")
-    red_classes = {
-        "red", "vermelho", "vermelha", "tin_valid_red", "tin_valid_red_square"
-    }
-    blue_classes = {
-        "blue", "azul", "tin_valid_blue", "tin_valid_blue_square"
-    }
-    if normalized in red_classes:
+    # O sufixo é só o formato da lata (o modelo usa tin_valid_red_triangle); o destino depende da cor.
+    if re.fullmatch(r"red|vermelh[oa]|tin_valid_red(_[a-z]+)*", normalized):
         return "delivery_red"
-    if normalized in blue_classes:
+    if re.fullmatch(r"blue|azul|tin_valid_blue(_[a-z]+)*", normalized):
         return "delivery_blue"
     return None
+
+
+def is_camera_reading(text: str) -> bool:
+    """O YOLO publica cada quadro no mesmo tópico, com a certeza no fim ("tin_valid_blue_square 0.87")."""
+    return re.search(r"\s\d*\.\d+$", text.strip()) is not None
 
 
 def classification_is_fresh(
@@ -84,6 +85,9 @@ class DeliveryRoutine(MissionBase):
     # ── Callbacks ───────────────────────────────────────────────
 
     def _on_product_class(self, msg: String):
+        # A classe da missão é a que o painel confirmou; um quadro da câmera não pode substituí-la.
+        if is_camera_reading(msg.data):
+            return
         val = msg.data.strip().lower()
         self.get_logger().info(f"Tópico /product_class recebido no TurtleBot 4: '{val}'")
         self.latest_product_class = val

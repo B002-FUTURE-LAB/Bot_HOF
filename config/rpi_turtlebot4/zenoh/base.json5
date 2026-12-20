@@ -1,0 +1,18 @@
+{
+  plugins: { ros2dds: {
+    nodename: "zenoh_bridge_base",
+    domain: 1,
+    allow: {
+      publishers: [".*/_do_not_use/.*"],
+      subscribers: [".*/_do_not_use/.*"],
+      service_servers: [".*/_do_not_use/.*"],
+      service_clients: [".*/_do_not_use/.*"],
+      action_servers: [".*/_do_not_use/.*"],
+      action_clients: [".*/_do_not_use/.*"],
+    },
+  } },
+  mode: "router",
+  connect: { endpoints: ["tcp/127.0.0.1:7447"] },
+  listen: { endpoints: ["tcp/127.0.0.1:7448"] },
+  scouting: { multicast: { enabled: false } },
+}

@@ -8,6 +8,11 @@ Serviços disponíveis:
   /start_delivery  →  std_srvs/Trigger
   /start_failure   →  std_srvs/Trigger
   /start_restock   →  std_srvs/Trigger
+  /stop_mission    →  std_srvs/Trigger
+
+Tópicos:
+  /mission_halt    ←  std_msgs/Empty   para tudo no lugar, nunca volta à dock
+  /mission_state   →  std_msgs/String  JSON {"busy": bool, "mission": nome ou null}
 
 Uso:
   ros2 run <pkg> mission_manager.py \
@@ -17,6 +22,7 @@ Ou diretamente:
   python3 scripts/mission_manager.py \
     --ros-args --params-file params/waypoints.yaml
 """
+import json
 import sys
 import os
 
@@ -29,6 +35,7 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from std_msgs.msg import Empty, String
 from std_srvs.srv import Trigger
 
 from delivery_routine import DeliveryRoutine
@@ -63,6 +70,11 @@ class MissionManager(Node):
         self.create_service(Trigger, "/start_failure", self._srv_failure, callback_group=self._cb_group)
         self.create_service(Trigger, "/start_restock", self._srv_restock, callback_group=self._cb_group)
         self.create_service(Trigger, "/stop_mission", self._srv_stop, callback_group=self._cb_group)
+
+        # ── Parada no lugar e estado, por tópico (resposta imediata) ─
+        self._state_pub = self.create_publisher(String, "/mission_state", 10)
+        self.create_subscription(Empty, "/mission_halt", self._on_halt, 10, callback_group=self._cb_group)
+        self.create_timer(0.5, self._publish_state, callback_group=self._cb_group)
 
         # ── Aguarda Nav2 ficar disponível ─────────────────────────
         self.get_logger().info("Aguardando Nav2 ficar disponível...")
@@ -99,6 +111,24 @@ class MissionManager(Node):
 
     def _srv_restock(self, req, resp):
         return self._trigger_routine("restock", self.restock, resp)
+
+    def _publish_state(self):
+        routines = {self.delivery: "delivery", self.failure: "failure", self.restock: "restock"}
+        self._state_pub.publish(String(data=json.dumps({
+            "busy": self._busy,
+            "mission": routines.get(self._active_routine),
+        })))
+
+    def _on_halt(self, _msg):
+        """Para no lugar. Vale para as três rotinas: um retorno à dock sem missão
+        ativa também precisa parar. Repetir o aviso não tem efeito colateral."""
+        if self._busy:
+            self.get_logger().warn("🛑 Parada no lugar recebida (/mission_halt)")
+        for routine in (self.delivery, self.failure, self.restock):
+            routine.cancel_current_mission()
+        self._active_routine = None
+        self._busy = False
+        self._publish_state()
 
     def _srv_stop(self, req, resp):
         self.get_logger().warn("🛑 Comando de CANCELAMENTO DE MISSÃO recebido (/stop_mission)!")

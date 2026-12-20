@@ -56,7 +56,47 @@ def receipt_is_fresh(received_at: Optional[float], now: float, max_age_s: float)
     return received_at is not None and 0.0 <= now - received_at <= max_age_s
 
 
+RETURN_TIMEOUT_S = 240.0
+DOCK_TIMEOUT_S = 45.0  # um dock normal leva uns 25 s
+DOCK_CANCEL_WAIT_S = 10.0
+DOCK_CLEARANCE_M = 0.26  # raio do robô (0,19) e mais 7 cm
+DOCK_IGNORE_M = 0.40  # a estação e a parede dela ficam perto de propósito
+DOCK_STRAY_M = 0.80  # o predock fica a 0,43 m da estação
+
+
+def dock_danger(scan, base, laser, station) -> Optional[str]:
+    """Avalia uma leitura do laser durante o dock.
+
+    base: (x, y, yaw) do robô no mapa. laser: (x, y, yaw) do sensor no robô.
+    """
+    bx, by, byaw = base
+    stray = math.hypot(bx - station[0], by - station[1])
+    if stray > DOCK_STRAY_M:
+        return f"o robô se afastou {stray:.2f} m da base"
+    cos, sin = math.cos(byaw), math.sin(byaw)
+    near = 0
+    for index, distance in enumerate(scan.ranges):
+        if not math.isfinite(distance) or not scan.range_min < distance < 1.0:
+            continue
+        angle = scan.angle_min + index * scan.angle_increment + laser[2]
+        x, y = laser[0] + distance * math.cos(angle), laser[1] + distance * math.sin(angle)
+        if math.hypot(x, y) >= DOCK_CLEARANCE_M:
+            continue
+        mx, my = bx + cos * x - sin * y, by + sin * x + cos * y
+        if math.hypot(mx - station[0], my - station[1]) > DOCK_IGNORE_M:
+            near += 1
+    return "há um objeto encostando no robô" if near >= 3 else None
+
+
 class MissionBase(Node):
+    _dock_busy = False
+    _dock_run = 0  # muda a cada dock; um resultado atrasado não vale para o seguinte
+    _dock_cancel_requested = False
+    _dock_goal_handle = None
+    _dock_guard_timer = None
+    _last_scan = None
+    _nav_run = 0
+
     def __init__(self, node_name: str = "mission_base"):
         super().__init__(node_name)
 
@@ -154,8 +194,11 @@ class MissionBase(Node):
     def _on_dock_status(self, msg: DockStatus):
         self._is_docked = bool(msg.is_docked)
         self._last_dock_status_monotonic = time.monotonic()
+        if msg.is_docked and self._dock_cancel_requested:
+            self._dock_busy = False  # na base não há manobra em curso, mesmo que a resposta tenha se perdido
 
-    def _on_scan(self, _msg: LaserScan) -> None:
+    def _on_scan(self, msg: LaserScan) -> None:
+        self._last_scan = msg
         self._last_scan_monotonic = time.monotonic()
 
     def _on_odom(self, _msg: Odometry) -> None:
@@ -285,6 +328,14 @@ class MissionBase(Node):
         stop_msg = Twist()
         for _ in range(5):
             self._cmd_vel_pub.publish(stop_msg)
+
+        self._dock_run += 1  # o resultado do dock cancelado não pode repetir a manobra
+        self._stop_dock_guard()
+        if self._dock_busy:
+            self._request_dock_cancel()
+            if self._finish_started:  # parada durante o recolhimento automático
+                self._auto_dock_recovering = False
+                self._notify_mission_complete(False)
 
         goal_handle = self._current_goal_handle
         if goal_handle is None:
@@ -464,6 +515,8 @@ class MissionBase(Node):
         attempt_str = f" (Tentativa {retry_count + 1}/3)" if retry_count > 0 else ""
         self.get_logger().info(f"🚀 Enviando Goal Nav2 para '{wp_name}': x={wp.x:.3f}, y={wp.y:.3f}{attempt_str}")
 
+        self._nav_run += 1
+        run = self._nav_run
         future = self.nav_client.send_goal_async(goal)
 
         def _on_sent(fut):
@@ -486,6 +539,7 @@ class MissionBase(Node):
                 self.get_logger().info(f"✅ Goal Nav2 aceito! Navegando para '{wp_name}'...")
                 gh.get_result_async().add_done_callback(
                     lambda rf: self._on_nav_result(rf, wp_name, done_cb, retry_count)
+                    if run == self._nav_run else None
                 )
             except Exception as e:
                 self.get_logger().error(f"Exceção ao enviar goal Nav2 ({e})")
@@ -651,9 +705,23 @@ class MissionBase(Node):
         future.add_done_callback(_on_pause)
 
     def dock(self, done_cb: Callable[[bool], None], tries_left: Optional[int] = None) -> None:
-        """Executa dock físico na estação de recarga."""
+        """Executa dock físico na estação de recarga, vigiado pelo laser."""
         if tries_left is None:
             tries_left = self.dock_tries
+
+        # Uma missão já encerrada pelo operador não pode voltar a mover o robô.
+        if self._is_cancelling or (
+            self._finish_started and not self._auto_dock_recovering
+        ):
+            done_cb(False)
+            return
+
+        # Um segundo pedido com o primeiro em curso derruba o create3_republisher
+        # do robô, e toda a telemetria da base vai junto.
+        if self._dock_busy:
+            self.get_logger().error("Já existe um docking em andamento; novo pedido não enviado")
+            done_cb(False)
+            return
 
         if not self.dock_client.wait_for_server(timeout_sec=3.0):
             self.get_logger().error("/dock indisponível")
@@ -661,47 +729,156 @@ class MissionBase(Node):
             return
 
         self.get_logger().info(f"Iniciando Docking... ({tries_left} tentativa(s))")
-        try:
-            future = self.dock_client.send_goal_async(Dock.Goal())
+        self._dock_run += 1
+        run = self._dock_run
+        self._dock_busy = True
+        self._dock_cancel_requested = False
+        self._dock_goal_handle = None
 
-            def _on_sent(fut):
-                try:
-                    gh = fut.result()
-                    if not gh.accepted:
-                        self.get_logger().warn("Dock rejeitado")
-                        if tries_left > 1:
-                            self.dock(done_cb, tries_left - 1)
-                        else:
-                            done_cb(False)
-                        return
-                    gh.get_result_async().add_done_callback(
-                        lambda rf: self._on_dock_result(rf, done_cb, tries_left)
-                    )
-                except Exception:
-                    done_cb(False)
-
-            future.add_done_callback(_on_sent)
-        except Exception:
-            done_cb(False)
-
-    def _on_dock_result(self, fut, done_cb: Callable[[bool], None], tries_left: int):
-        try:
-            status = fut.result().status
-            if status == GoalStatus.STATUS_SUCCEEDED:
+        def _ended(docked: bool) -> None:
+            self._dock_goal_handle = None
+            self._dock_busy = False
+            if run != self._dock_run:  # abandonado: quem cancelou decide o que vem depois
+                return
+            self._dock_run += 1
+            self._stop_dock_guard()
+            if docked:
                 self._is_docked = True
                 self._last_dock_status_monotonic = time.monotonic()
                 self.get_logger().info("✅ Docking concluído com SUCESSO!")
                 self._pause_nav2_after_dock(lambda: done_cb(True))
             elif tries_left > 1:
-                self.dock(done_cb, tries_left - 1)
+                self.get_logger().warn("Docking não concluído; voltando ao predock_point antes de repetir")
+                self.navigate_to(
+                    "predock_point",
+                    lambda ok: self.dock(done_cb, tries_left - 1) if ok else done_cb(False),
+                )
             else:
                 done_cb(False)
-        except Exception:
-            done_cb(False)
+
+        def _on_result(fut) -> None:
+            try:
+                _ended(fut.result().status == GoalStatus.STATUS_SUCCEEDED)
+            except Exception as exc:
+                self.get_logger().error(f"Falha ao ler resultado do docking: {exc}")
+                _ended(False)
+
+        def _on_sent(fut) -> None:
+            try:
+                gh = fut.result()
+                if not gh.accepted:
+                    self.get_logger().warn("Dock rejeitado")
+                    _ended(False)
+                    return
+                self._dock_goal_handle = gh
+                gh.get_result_async().add_done_callback(_on_result)
+                if self._dock_cancel_requested:
+                    gh.cancel_goal_async()
+            except Exception as exc:
+                self.get_logger().error(f"Falha ao enviar docking: {exc}")
+                _ended(False)
+
+        try:
+            self._start_dock_guard(run, done_cb)
+            self.dock_client.send_goal_async(Dock.Goal()).add_done_callback(_on_sent)
+        except Exception as exc:
+            self.get_logger().error(f"Exceção ao iniciar docking: {exc}")
+            _ended(False)
+
+    def _request_dock_cancel(self) -> None:
+        """Pede o cancelamento; o fim só é confirmado pelo resultado da action."""
+        if not self._dock_busy or self._dock_cancel_requested:
+            return
+        self._dock_cancel_requested = True
+        if self._dock_goal_handle is not None:
+            self._dock_goal_handle.cancel_goal_async()
+
+    def _start_dock_guard(self, run: int, done_cb: Callable[[bool], None]) -> None:
+        """Durante o dock quem dirige é a Create 3, que não lê o laser: vigia por ela."""
+        started = time.monotonic()
+        seen = {"scan": None, "bad": 0, "cancelled_at": None}
+
+        def _check() -> None:
+            if run != self._dock_run:
+                return
+            now = time.monotonic()
+            if seen["cancelled_at"] is not None:
+                if now - seen["cancelled_at"] > DOCK_CANCEL_WAIT_S:
+                    self._dock_run += 1
+                    self._stop_dock_guard()
+                    self.get_logger().error("A base não confirmou o fim do docking; nenhum outro pedido será enviado")
+                    done_cb(False)
+                return
+            reason = None
+            if now - started > DOCK_TIMEOUT_S:
+                reason = f"não encaixou em {DOCK_TIMEOUT_S:.0f} s"
+            elif (
+                self._is_docked is not True
+                and self._last_scan is not None
+                and self._last_scan is not seen["scan"]
+                and receipt_is_fresh(self._last_scan_monotonic, now, 1.0)
+            ):
+                seen["scan"] = self._last_scan
+                danger = self._dock_danger(self._last_scan)
+                seen["bad"] = seen["bad"] + 1 if danger else 0
+                if seen["bad"] >= 3:
+                    reason = danger
+            if reason:
+                self.get_logger().warn(f"Docking interrompido: {reason}")
+                seen["cancelled_at"] = now
+                self._request_dock_cancel()
+
+        self._stop_dock_guard()
+        self._dock_guard_timer = self.create_timer(0.1, _check, callback_group=self._cb_group)
+
+    def _stop_dock_guard(self) -> None:
+        timer, self._dock_guard_timer = self._dock_guard_timer, None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _dock_danger(self, scan: LaserScan) -> Optional[str]:
+        """Motivo para interromper o dock, ou None. Sem TF não há como julgar."""
+        try:
+            base = self._planar_tf(self.frame_id, self.base_frame_id)
+            laser = self._planar_tf(self.base_frame_id, scan.header.frame_id)
+        except (TransformException, AttributeError, ValueError, RuntimeError):
+            return None
+        station = self.waypoints["dock_station"]
+        return dock_danger(scan, base, laser, (station.x, station.y))
+
+    def _planar_tf(self, target: str, source: str) -> tuple[float, float, float]:
+        transform = self._tf_buffer.lookup_transform(target, source, Time()).transform
+        q = transform.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return transform.translation.x, transform.translation.y, yaw
+
+    def _abandon_dock(self, next_cb: Callable[[bool], None]) -> None:
+        """Encerra o dock em curso sem chamar seu callback; next_cb(True) quando a base confirmar."""
+        self._dock_run += 1
+        self._stop_dock_guard()
+        self._request_dock_cancel()
+        deadline = time.monotonic() + DOCK_CANCEL_WAIT_S
+        holder = {}
+
+        def _check() -> None:
+            if holder.get("done") or (self._dock_busy and time.monotonic() < deadline):
+                return
+            holder["done"] = True
+            holder["timer"].cancel()
+            next_cb(not self._dock_busy)
+
+        holder["timer"] = self.create_timer(0.2, _check, callback_group=self._cb_group)
 
     def return_to_dock(self, done_cb: Callable[[bool], None]) -> None:
         """Navega para predock_point e em seguida acopla na Dock Station."""
         self.get_logger().info("Navegando para predock_point para iniciar o Docking...")
+        # A tarefa já terminou: a volta tem prazo próprio. Antes, o prazo da
+        # missão estourava no meio do dock e disparava um segundo dock.
+        if getattr(self, "_watchdog_timer", None) is not None:
+            self.start_mission_watchdog(RETURN_TIMEOUT_S)
         self.navigate_to(
             "predock_point",
             lambda ok: self.dock(done_cb) if ok else done_cb(False),
@@ -735,7 +912,19 @@ class MissionBase(Node):
                 self._auto_dock_recovering = False
                 self._notify_mission_complete(False)
 
-            self.return_to_dock(_on_emergency_dock_done)
+            self._nav_run += 1  # a meta antiga, se houver, não deve mais ser repetida
+            if not self._dock_busy:
+                self.return_to_dock(_on_emergency_dock_done)
+                return
+
+            def _after_cancel(ended: bool):
+                if ended:
+                    self.return_to_dock(_on_emergency_dock_done)
+                else:
+                    self.get_logger().error("A base não confirmou o fim do docking; recolha o robô manualmente")
+                    _on_emergency_dock_done(False)
+
+            self._abandon_dock(_after_cancel)
             return
 
         self._notify_mission_complete(success)

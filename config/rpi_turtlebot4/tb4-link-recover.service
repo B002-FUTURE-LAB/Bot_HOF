@@ -1,0 +1,11 @@
+[Unit]
+Description=Recupera a ponte Zenoh e a Create 3 apos iniciar o bringup
+After=turtlebot4.service docker.service
+PartOf=turtlebot4.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tb4_link_recover.sh
+
+[Install]
+WantedBy=turtlebot4.service

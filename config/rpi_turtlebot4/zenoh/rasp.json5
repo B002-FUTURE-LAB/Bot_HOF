@@ -1,0 +1,6 @@
+{
+  plugins: { ros2dds: { nodename: "zenoh_bridge_rasp", domain: 0 } },
+  mode: "router",
+  listen: { endpoints: ["tcp/0.0.0.0:7447"] },
+  scouting: { multicast: { enabled: false } },
+}

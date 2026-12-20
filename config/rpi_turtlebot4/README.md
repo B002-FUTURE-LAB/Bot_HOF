@@ -9,3 +9,11 @@ This directory stores the live configuration files from the physical TurtleBot 4
 ## Important Hardware Note (OAK-D Pro USB Stability)
 
 In `oakd_pro.yaml`, `i_usb_speed` is set to `HIGH` (USB 2.0 High-Speed, 480 Mbps) and `i_laser_dot_brightness` is set to `0` to prevent USB 3.0 SuperSpeed enumeration brownouts (`X_LINK_ERROR` / `error -71`) on the Raspberry Pi 4 when battery voltage drops.
+
+## CycloneDDS + Zenoh (current setup)
+
+The robot no longer uses FastDDS with a Discovery Server. `setup.bash`, `discovery.*` and `fastdds_*.xml` above are kept as a record of the previous setup.
+
+- `cyclonedds_zenoh.xml`: goes in `/etc/turtlebot4/`, selected by `CYCLONEDDS_URI`; keeps the robot's ROS on loopback.
+- `zenoh/`: copy of `~/zenoh`, used by the `zenoh_base` and `zenoh_rasp` containers.
+- `fix_zenoh_bridge.sh`: disables the old duplicate bridge, restarts the Create 3 application and checks `/odom`.
